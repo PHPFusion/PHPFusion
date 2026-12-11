@@ -191,6 +191,7 @@ class Introduction extends InstallCore {
                 if ($dropped === count($coretables)) {
                     @unlink(BASEDIR.'config_temp.php');
                     @unlink(BASEDIR.'config.php');
+                    @unlink(BASEDIR.'config_recovery.php');
                     @unlink(BASEDIR.'.htaccess');
                     unset($_SESSION['installer_recover_current_upgrade']);
                     self::setInstallerMode(self::MODE_INSTALL);

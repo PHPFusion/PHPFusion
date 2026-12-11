@@ -60,7 +60,8 @@ class DatabaseSetup extends InstallCore {
                 'db_driver'       => extension_loaded('pdo_mysql') ? 'pdo' : 'mysqli',
                 'localeset'       => post("localeset"),
                 'secret_key_salt' => self::createRandomPrefix(32),
-                'secret_key'      => self::createRandomPrefix(32)
+                'secret_key'      => self::createRandomPrefix(32),
+                'recovery_key'    => self::getRecoveryKey() ?: self::createRecoveryKey()
             ];
 
             // Force underscores for these two values
@@ -93,7 +94,8 @@ class DatabaseSetup extends InstallCore {
                 'db_prefix'     => DB_PREFIX,
                 'cookie_prefix' => COOKIE_PREFIX,
                 'db_driver'     => $db_driver,
-                'localeset'     => LOCALESET
+                'localeset'     => LOCALESET,
+                'recovery_key'  => defined('RECOVERY_KEY') ? RECOVERY_KEY : self::getRecoveryKey()
             ];
         }
 
@@ -294,7 +296,12 @@ class DatabaseSetup extends InstallCore {
                  */
                 if ($debug_process === FALSE) {
                     require_once(INCLUDES.'htaccess_include.php');
-                    Installer\write_config(self::$connection);
+                    if (!Installer\write_config(self::$connection)) {
+                        addnotice('danger', self::$locale['setup_1307']);
+                        self::installerStep(self::STEP_DB_SETTINGS_FORM);
+                        redirect(FUSION_REQUEST);
+                    }
+                    $_SESSION['installer_recovery_ok'] = TRUE;
 
                     unset($_SESSION['installer_recover_current_upgrade']);
 
