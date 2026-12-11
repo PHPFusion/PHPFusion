@@ -75,6 +75,7 @@ class InstallCore extends Infusions {
         'cookie_prefix'   => NULL,
         'secret_key_salt' => NULL,
         'secret_key'      => NULL,
+        'recovery_key'    => NULL,
         'db_driver'       => NULL
     ];
 
@@ -128,16 +129,18 @@ class InstallCore extends Infusions {
 
         if (self::$setup_instance == NULL) {
 
+            session_start();
+
             self::$setup_instance = new static();
 
-            // ALWAYS reset config to config_temp.php
+            self::guardInstallerAccess();
+
+            // ALWAYS reset config to config_temp.php, after authorization.
             if (file_exists(BASEDIR.'config.php')) {
                 @rename(BASEDIR.'config.php', BASEDIR.'config_temp.php');
                 @chmod(BASEDIR.'config_temp.php', 0755);
                 maintenance_mode();
             }
-
-            session_start();
 
             self::resolveInstallerMode();
 
@@ -171,6 +174,117 @@ class InstallCore extends Infusions {
         }
 
         return self::$setup_instance;
+    }
+
+    /**
+     * Generate a new installer recovery key.
+     *
+     * @return string
+     */
+    public static function createRecoveryKey() {
+        return bin2hex(random_bytes(32));
+    }
+
+    /**
+     * Read the recovery key from config_recovery.php.
+     *
+     * The key file returns a string instead of defining constants, so it can be
+     * inspected without loading the application configuration or its constants.
+     *
+     * @return string|null
+     */
+    public static function getRecoveryKey() {
+        static $key = FALSE;
+
+        if ($key !== FALSE) {
+            return $key;
+        }
+
+        $file = BASEDIR.'config_recovery.php';
+        if (!is_file($file)) {
+            $key = NULL;
+            return $key;
+        }
+
+        $value = include $file;
+        $value = is_string($value) ? strtolower($value) : '';
+        $key = preg_match('/\A[a-f0-9]{64}\z/', $value) ? $value : NULL;
+
+        return $key;
+    }
+
+    /**
+     * Require an out-of-band recovery key before touching an installed site.
+     */
+    private static function guardInstallerAccess() {
+        if (!file_exists(BASEDIR.'config.php') && !file_exists(BASEDIR.'config_temp.php')) {
+            return;
+        }
+
+        if (!empty($_SESSION['installer_recovery_ok'])) {
+            return;
+        }
+
+        $key = self::getRecoveryKey();
+        $provided = isset($_POST['recovery_key']) && is_string($_POST['recovery_key']) ? strtolower($_POST['recovery_key']) : '';
+
+        if ($key !== NULL && $provided !== '' && hash_equals($key, $provided)) {
+            $_SESSION['installer_recovery_ok'] = TRUE;
+            if (!headers_sent()) {
+                $target = isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : 'install.php';
+                $target = str_replace(["\r", "\n"], '', $target);
+                header('Location: '.$target, TRUE, 303);
+                exit;
+            }
+            return;
+        }
+
+        self::renderRecoveryLock($key !== NULL, $provided !== '');
+    }
+
+    /**
+     * Render a minimal 403 page without loading the application theme.
+     *
+     * @param bool $has_key
+     * @param bool $attempted
+     */
+    private static function renderRecoveryLock($has_key, $attempted) {
+        http_response_code(403);
+        header('Content-Type: text/html; charset=UTF-8');
+        header('Cache-Control: no-store');
+
+        $action = htmlspecialchars(isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : 'install.php', ENT_QUOTES, 'UTF-8');
+
+        $body = '<!doctype html><html lang="en"><head><meta charset="utf-8">';
+        $body .= '<meta name="viewport" content="width=device-width, initial-scale=1">';
+        $body .= '<title>PHPFusion installer recovery locked</title>';
+        $body .= '<style>body{background:#0c1110;color:#e2e6dc;font:16px/1.6 monospace;margin:0;padding:10vh 8vw}';
+        $body .= 'main{max-width:720px;margin:auto}h1{color:#c7ff31;font-size:28px}';
+        $body .= 'code{background:#18201b;padding:2px 5px;border-radius:3px}';
+        $body .= 'input{width:100%;padding:12px;background:#0c1110;border:1px solid #344136;color:#e2e6dc;font:inherit;margin:12px 0}';
+        $body .= 'button{padding:12px 20px;background:#c7ff31;border:0;color:#081006;font-weight:700;cursor:pointer}';
+        $body .= '.error{color:#ff6a6a}</style></head><body><main>';
+        $body .= '<h1>Recovery is locked</h1>';
+
+        if ($has_key) {
+            $body .= '<p>This site is already installed. Enter the recovery key stored in <code>config_recovery.php</code> to continue.</p>';
+            if ($attempted) {
+                $body .= '<p class="error">The recovery key was not valid.</p>';
+            }
+            $body .= '<form method="post" action="'.$action.'">';
+            $body .= '<label for="recovery_key">Recovery key</label>';
+            $body .= '<input id="recovery_key" name="recovery_key" type="password" autocomplete="off" autofocus>';
+            $body .= '<button type="submit">Unlock installer</button></form>';
+        } else {
+            $body .= '<p>This site is already installed, but no recovery key file was found. The installer will not rename <code>config.php</code> or enable maintenance mode without it.</p>';
+            $body .= '<p>To enable recovery, create <code>config_recovery.php</code> in the PHPFusion root containing a 64-character hexadecimal key:</p>';
+            $body .= '<pre><code>&lt;?php return \'&lt;64 hex characters&gt;\';</code></pre>';
+            $body .= '<p>Or restore <code>config.php</code> from a trusted backup and remove this installer from the web root.</p>';
+        }
+
+        $body .= '</main></body></html>';
+        echo $body;
+        exit;
     }
 
     /**
@@ -308,6 +422,7 @@ class InstallCore extends Infusions {
             'db_pass'       => '',
             'db_prefix'     => '',
             'cookie_prefix' => '',
+            'recovery_key'  => '',
         ];
 
         if (is_file(BASEDIR.'config_temp.php') && filesize(BASEDIR.'config_temp.php') > 0) { // config_temp might be blank
@@ -330,6 +445,11 @@ class InstallCore extends Infusions {
 
         if (empty(self::$connection['secret_key_salt']) && !defined('SECRET_KEY_SALT')) {
             self::$connection['secret_key_salt'] = self::createRandomPrefix(32);
+        }
+
+        if (empty(self::$connection['recovery_key'])) {
+            $existing_key = self::getRecoveryKey();
+            self::$connection['recovery_key'] = $existing_key !== NULL ? $existing_key : self::createRecoveryKey();
         }
     }
 
@@ -374,6 +494,11 @@ class InstallCore extends Infusions {
             }
             if (defined('SECRET_KEY_SALT')) {
                 $default_path['SECRET_KEY_SALT'] = SECRET_KEY_SALT;
+            }
+            if (($recovery_key = self::getRecoveryKey()) !== NULL) {
+                $default_path['recovery_key'] = $recovery_key;
+            } elseif (defined('RECOVERY_KEY')) {
+                $default_path['recovery_key'] = RECOVERY_KEY;
             }
             self::$config = $default_path;
         }
@@ -452,6 +577,7 @@ class InstallCore extends Infusions {
                 maintenance_mode(FALSE);
                 unset($_SESSION['step']);
                 unset($_SESSION['installer_mode']);
+                unset($_SESSION['installer_recovery_ok']);
                 redirect(BASEDIR.'index.php');
                 break;
         }
